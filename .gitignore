@@ -2,7 +2,8 @@
 __pycache__/
 *.py[codz]
 *$py.class
-
+hw1_bpe_and_lm
+hw2_huggingface
 # C extensions
 *.so
 

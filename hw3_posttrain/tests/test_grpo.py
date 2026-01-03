@@ -143,6 +143,7 @@ def test_compute_policy_gradient_loss_no_baseline(
         old_log_probs=old_log_probs,
         cliprange=0.5,
     )
+    print(f"output: {output.shape}")
     numpy_snapshot.assert_match(output)
 
 
@@ -190,11 +191,15 @@ def test_compute_policy_gradient_loss_grpo_clip(
 
 def test_masked_mean_dim0(numpy_snapshot, tensor, mask):
     """Test masked mean along dimension 0."""
+    print(f"tensor: {tensor.shape}")
+    print(f"mask: {mask.shape}")
     output = masked_mean(
         tensor=tensor,
         mask=mask,
         dim=0,
     )
+    print(f"output: {output.shape}")
+    # print(f"mask: {mask.shape}")
     numpy_snapshot.assert_match(output)
 
 
