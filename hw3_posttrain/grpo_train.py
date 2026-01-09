@@ -198,9 +198,15 @@ def get_response_log_probs(
                 the entropy of the next token predictions.
     """
     # Forward pass
+    print("start getting response log probs")
+    print(input_ids.shape)
+    import gc
+    gc.collect()
+    from vllm.distributed.parallel_state import destroy_model_parallel
+    destroy_model_parallel()
     outputs = model(input_ids=input_ids)
     logits = outputs.logits  # (batch_size, seq_len, vocab_size)
-    
+    print("end getting response log probs")
     # Compute log probabilities for all tokens
     log_probs_all = torch.nn.functional.log_softmax(logits, dim=-1)  # (batch_size, seq_len, vocab_size)
     
@@ -235,7 +241,6 @@ def vllm_generate(
     max_tokens: int = 1024,
     stop: Optional[List[str]] = None,
     min_tokens: int = 4,
-    stop_at_second: bool = False,
 ) -> List[List[str]]:
     """
     Generate completions using vLLM.
@@ -249,7 +254,6 @@ def vllm_generate(
         max_tokens: Maximum tokens to generate.
         stop: Stop tokens.
         min_tokens: Minimum tokens to generate.
-        stop_at_second: If True, stop at the second occurrence of stop token (for r1_zero prompt).
 
     Returns:
         List of lists of completions. Each inner list contains n completions for one prompt.
@@ -259,15 +263,17 @@ def vllm_generate(
     for prompt in prompts:
         expanded_prompts.extend([prompt] * n)
     
+    print(stop)
+    print(expanded_prompts[0])
+    print(max_tokens)
     # Create sampling params
-    # For r1_zero prompt, we need to stop at second </answer>, so we don't set stop here
-    # and handle it manually after generation
     sampling_params = SamplingParams(
         temperature=temperature,
         top_p=top_p,
         max_tokens=max_tokens,
-        stop=stop if not stop_at_second else None,
+        stop=stop,
         min_tokens=min_tokens,
+        include_stop_str_in_output=True,
     )
     
     # Generate
@@ -281,20 +287,12 @@ def vllm_generate(
         completions = []
         for output in outputs[start_idx:end_idx]:
             text = output.outputs[0].text
-            # If stop_at_second, find second occurrence of </answer> and truncate
-            if stop_at_second and stop and "</answer>" in stop:
-                # Count occurrences of </answer>
-                parts = text.split("</answer>")
-                if len(parts) >= 3:  # At least 2 occurrences
-                    # Keep up to second occurrence
-                    text = "</answer>".join(parts[:2]) + "</answer>"
-                elif len(parts) == 2:  # Only one occurrence
-                    # Keep as is (might be incomplete)
-                    text = parts[0] + "</answer>"
             completions.append(text)
         results.append(completions)
     
     return results
+
+    
 
 
 @dataclass
@@ -320,10 +318,10 @@ class GRPOConfig:
 
     # Training configuration
     epochs_per_rollout_batch: int = 1  # On-policy by default
-    train_batch_size: int = 256  # On-policy by default
+    train_batch_size: int = 128  # On-policy by default
     gradient_accumulation_steps: int = 128  # microbatch size = 2
     grad_clip: float = 1.0
-    max_seq_len: int = 2048
+    max_seq_len: int = 1532
 
     # Loss configuration
     loss_type: Literal["no_baseline", "reinforce_with_baseline", "grpo_clip"] = "reinforce_with_baseline"
@@ -336,13 +334,15 @@ class GRPOConfig:
 
     # Logging and evaluation
     eval_every_steps: int = 5
-    eval_batch_size: int = 1024
+    eval_batch_size: int = 128
     save_every_steps: int = 50
     log_every_steps: int = 1
 
     # System
     seed: int = 42
-    gpu_memory_utilization: float = 0.6
+    gpu_memory_utilization: float = 0.5
+    sync_every_steps: int = 1  # Sync model to vLLM every N steps (1 = every step, for on-policy)
+    old_log_probs_batch_size: int = 1 # Batch size for computing old log probs (smaller = less memory)
 
     def __post_init__(self):
         # Validation
@@ -394,6 +394,7 @@ class GRPOTrainer:
         self.llm = LLM(
             model=config.model_name,
             gpu_memory_utilization=config.gpu_memory_utilization,
+            max_model_len=config.max_seq_len,
         )
 
         # Initialize torch model for training
@@ -417,6 +418,38 @@ class GRPOTrainer:
         # Training state
         self.global_step = 0
         self.training_logs = []
+        
+        # Create temporary directory for model syncing
+        self.temp_sync_dir = self.run_dir / "temp_sync_model"
+        self.temp_sync_dir.mkdir(exist_ok=True)
+
+    def sync_model_to_vllm(self):
+        """
+        Sync trained model weights to vLLM instance.
+        
+        This is critical for on-policy training, where rollouts should be
+        generated using the current policy, not an outdated one.
+        """
+        print("  Syncing model weights to vLLM...")
+        
+        # Save current training model to temporary directory
+        self.model.save_pretrained(self.temp_sync_dir)
+        self.tokenizer.save_pretrained(self.temp_sync_dir)
+        
+        # Release old vLLM instance to free GPU memory
+        from vllm.distributed.parallel_state import destroy_model_parallel
+        import gc
+        destroy_model_parallel()
+        del self.llm # Isn't necessary for releasing memory, but why not
+        gc.collect()
+        torch.cuda.empty_cache()
+        # Reload vLLM with updated weights
+        self.llm = LLM(
+            model=str(self.temp_sync_dir),
+            gpu_memory_utilization=self.cfg.gpu_memory_utilization,
+            max_model_len=self.cfg.max_seq_len,
+        )
+        print("  Model sync complete.")
 
     def sample_train_prompts(self, n_prompts: int) -> List[Tuple[str, str]]:
         """Sample random prompts from training set."""
@@ -426,15 +459,13 @@ class GRPOTrainer:
     def generate_rollouts(self, prompts: List[str], n_samples: int) -> List[str]:
         """Generate rollouts using vLLM."""
         # Determine stop tokens based on prompt type
-        # For r1_zero prompt, stop at the second </answer> tag
         if self.cfg.prompt_type == "question_only":
             stop_tokens = ["\n\n", self.tokenizer.eos_token]
-            stop_at_second = False
         else:
-            # Stop at second </answer> tag as per README instructions
+            # Stop at first </answer> tag
             stop_tokens = ["</answer>"]
-            stop_at_second = True
 
+        print("start generating rollouts")
         all_completions = vllm_generate(
             self.llm,
             prompts,
@@ -444,9 +475,8 @@ class GRPOTrainer:
             max_tokens=self.cfg.sampling_max_tokens,
             stop=stop_tokens,
             min_tokens=self.cfg.sampling_min_tokens,
-            stop_at_second=stop_at_second,
         )
-
+        print("end generating rollouts")
         # Flatten: n_prompts * group_size completions
         rollouts = []
         for completions_per_prompt in all_completions:
@@ -544,12 +574,12 @@ class GRPOTrainer:
         # Compute once and reuse for each epoch (don't recompute every epoch)
         old_log_probs = None
         if self.cfg.loss_type == "grpo_clip" or self.cfg.epochs_per_rollout_batch > 1:
-            print(f"  Computing old log probs...")
+            print(f"  Computing old log probs (batch_size={self.cfg.old_log_probs_batch_size})...")
             self.model.eval()
             old_log_probs_list = []
-            for i in range(0, len(input_ids), 32):  # Process in smaller batches
-                batch_input = input_ids[i:i+32].to(self.device)
-                batch_labels = labels[i:i+32].to(self.device)
+            for i in range(0, len(input_ids), self.cfg.old_log_probs_batch_size):
+                batch_input = input_ids[i:i+self.cfg.old_log_probs_batch_size].to(self.device)
+                batch_labels = labels[i:i+self.cfg.old_log_probs_batch_size].to(self.device)
                 with torch.inference_mode():  # Do not differentiate with respect to old log probs
                     result = get_response_log_probs(
                         self.model,
@@ -571,6 +601,11 @@ class GRPOTrainer:
         for epoch in range(self.cfg.epochs_per_rollout_batch):
             # Shuffle indices for this epoch
             indices = torch.randperm(len(input_ids))
+            
+            # Track gradient accumulation counter per epoch
+            # This ensures proper gradient accumulation within each epoch
+            grad_accum_counter = 0
+            n_microbatches = (len(indices) + self.cfg.micro_train_batch_size - 1) // self.cfg.micro_train_batch_size
 
             for mb_idx in range(0, len(indices), self.cfg.micro_train_batch_size):
                 # Get microbatch indices
@@ -617,8 +652,17 @@ class GRPOTrainer:
                 if "clip_fraction" in loss_metadata:
                     epoch_clip_fractions.append(loss_metadata["clip_fraction"])
 
+                # Increment gradient accumulation counter
+                grad_accum_counter += 1
+                
                 # Optimizer step every gradient_accumulation_steps microbatches
-                if (mb_idx // self.cfg.micro_train_batch_size + 1) % self.cfg.gradient_accumulation_steps == 0:
+                # Also update on the last microbatch of the epoch if there are accumulated gradients
+                should_update = (
+                    grad_accum_counter % self.cfg.gradient_accumulation_steps == 0 or
+                    (mb_idx + self.cfg.micro_train_batch_size >= len(indices) and grad_accum_counter > 0)
+                )
+                
+                if should_update:
                     # Gradient clipping
                     grad_norm = torch.nn.utils.clip_grad_norm_(
                         self.model.parameters(),
@@ -629,6 +673,9 @@ class GRPOTrainer:
                     # Optimizer step
                     self.optimizer.step()
                     self.optimizer.zero_grad(set_to_none=True)
+                    
+                    # Reset counter after update
+                    grad_accum_counter = 0
 
         # Aggregate epoch metrics
         step_metrics["train/loss"] = sum(epoch_losses) / len(epoch_losses) if epoch_losses else 0.0
@@ -649,16 +696,26 @@ class GRPOTrainer:
 
         set_seed(self.cfg.seed)
 
-        # Initial evaluation
-        print("Initial evaluation...")
-        val_metrics = self.evaluate()
-        print(f"Initial validation: {val_metrics}")
+        # # Initial evaluation
+        # print("Initial evaluation...")
+        # val_metrics = self.evaluate()
+        # print(f"Initial validation: {val_metrics}")
 
         # Training loop
         for step in range(1, self.cfg.n_grpo_steps + 1):
             print(f"\n--- GRPO Step {step}/{self.cfg.n_grpo_steps} ---")
 
-            # Training step
+            # Sync model to vLLM BEFORE generating rollouts
+            # For on-policy training (epochs_per_rollout_batch == 1), sync every step before rollouts
+            # For off-policy training, sync frequency is controlled by sync_every_steps
+            # This ensures rollouts are generated using the latest model weights
+            if step != 1 and step % self.cfg.sync_every_steps == 0:
+                print(step, self.cfg.sync_every_steps)
+                print("syncing model to vLLM")
+                self.sync_model_to_vllm()
+                print("model synced to vLLM")
+
+            # Training step (generates rollouts and trains)
             train_metrics = self.train_step()
 
             # Log metrics
@@ -721,6 +778,7 @@ def main(
     ),
     seed: int = typer.Option(42, help="Random seed"),
     eval_every_steps: int = typer.Option(5, help="Evaluate every N steps"),
+    old_log_probs_batch_size: int = typer.Option(8, help="Batch size for computing old log probs"),
 ):
     """GRPO Training Script."""
     # Create config
@@ -741,6 +799,7 @@ def main(
         prompt_type=prompt_type,
         seed=seed,
         eval_every_steps=eval_every_steps,
+        old_log_probs_batch_size=old_log_probs_batch_size,
     )
 
     # Create trainer and train

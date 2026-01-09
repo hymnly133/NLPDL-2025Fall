@@ -288,6 +288,7 @@ def grpo_microbatch_train_step(
             包含底层损失调用的元数据以及您可能想要记录的任何其他统计信息的字典。
     """
     # 1. 计算每个 token 的策略梯度损失
+    print("grpo_microbatch_train_step")
     per_token_loss, loss_metadata = compute_policy_gradient_loss(
         policy_log_probs=policy_log_probs,
         loss_type=loss_type,
@@ -314,9 +315,10 @@ def grpo_microbatch_train_step(
     # 这样当我们累积多个微批次时，梯度的总和是正确的
     adjusted_loss = loss / gradient_accumulation_steps
     
+    print("adjusted_loss", adjusted_loss)
     # 5. 反向传播
     adjusted_loss.backward()
-    
+    print("backward done")
     # 准备返回的元数据
     metadata = {
         "per_example_loss_mean": per_example_loss.mean().item(),
